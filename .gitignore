@@ -1,0 +1,16 @@
+# Build output
+target/
+wasm/target/
+wasm/pkg/
+
+# Node data and wallets: NEVER upload these
+kovium_mainnet_data/
+kovium_wallet.json
+kovium_notes.json
+*.wallet.json
+*.seed
+.env
+
+# Editor / OS
+.DS_Store
+*.swp
