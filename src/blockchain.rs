@@ -1332,6 +1332,271 @@ mod tests {
         assert_eq!(state_back.utxo_set.len(), s1.utxo_set.len());
     }
 
+    // ------------------------------------------------------------------------------------
+    // Security tests: attacks that must be rejected, with the chain state left untouched.
+    // ------------------------------------------------------------------------------------
+
+    #[test]
+    fn test_security_double_spend_and_replay() {
+        let miner = QuantumKeypair::generate();
+        let alice = QuantumKeypair::generate();
+        let bob = QuantumKeypair::generate();
+        let (mut chain, mut ts, coinbases) = mined_chain(&miner, COINBASE_MATURITY);
+        let funding = coinbases[0];
+        ts += TARGET_BLOCK_TIME_SECS;
+
+        // Two DIFFERENT payments that spend the SAME coin.
+        let to_alice = build_payment(
+            &miner,
+            &[funding],
+            vec![TxOutput::normal(&alice.address(), KOV)],
+            MIN_TX_FEE_ATOMIC,
+            &miner.address(),
+        )
+        .unwrap();
+        let to_bob = build_payment(
+            &miner,
+            &[funding],
+            vec![TxOutput::normal(&bob.address(), KOV)],
+            MIN_TX_FEE_ATOMIC,
+            &miner.address(),
+        )
+        .unwrap();
+
+        // Both in one block: the second one is rejected and nothing changes.
+        let tip_before = chain.tip_hash;
+        let utxo_count_before = chain.utxo_set.len();
+        let both = make_block(&chain, &miner.address(), ts, vec![to_alice.clone(), to_bob.clone()], 0);
+        assert!(matches!(
+            chain.apply_block(&both, ts),
+            Err(BlockValidationError::TransactionError {
+                tx_index: 1,
+                source: TxValidationError::UnknownOrSpentUtxo(_)
+            })
+        ));
+        assert_eq!(chain.tip_hash, tip_before);
+        assert_eq!(chain.utxo_set.len(), utxo_count_before);
+
+        // The first one alone is fine.
+        let ok_block = make_block(&chain, &miner.address(), ts, vec![to_alice.clone()], 0);
+        chain.apply_block(&ok_block, ts).expect("first payment must apply");
+        assert_eq!(chain.total_utxo_value(), chain.total_minted_atomic);
+
+        // Later: the competing payment and a replay of the first one are both rejected.
+        ts += TARGET_BLOCK_TIME_SECS;
+        for tx in [to_bob, to_alice] {
+            let tip = chain.tip_hash;
+            let blk = make_block(&chain, &miner.address(), ts, vec![tx], 0);
+            assert!(matches!(
+                chain.apply_block(&blk, ts),
+                Err(BlockValidationError::TransactionError {
+                    source: TxValidationError::UnknownOrSpentUtxo(_),
+                    ..
+                })
+            ));
+            assert_eq!(chain.tip_hash, tip);
+        }
+        assert_eq!(chain.total_utxo_value(), chain.total_minted_atomic);
+    }
+
+    #[test]
+    fn test_security_theft_tampering_and_low_fee() {
+        let miner = QuantumKeypair::generate();
+        let thief = QuantumKeypair::generate();
+        let (mut chain, mut ts, coinbases) = mined_chain(&miner, COINBASE_MATURITY);
+        let funding = coinbases[0];
+        ts += TARGET_BLOCK_TIME_SECS;
+        let tip = chain.tip_hash;
+
+        // A thief signs a spend of the miner's coin with the thief's own key.
+        let stolen = build_payment(
+            &thief,
+            &[funding],
+            vec![TxOutput::normal(&thief.address(), KOV)],
+            MIN_TX_FEE_ATOMIC,
+            &thief.address(),
+        )
+        .unwrap();
+        let blk = make_block(&chain, &miner.address(), ts, vec![stolen], 0);
+        assert!(matches!(
+            chain.apply_block(&blk, ts),
+            Err(BlockValidationError::TransactionError {
+                source: TxValidationError::InputOwnerMismatch(0),
+                ..
+            })
+        ));
+
+        // A valid payment whose recipient is swapped to the thief after signing.
+        let honest = build_payment(
+            &miner,
+            &[funding],
+            vec![TxOutput::normal(&miner.address(), KOV)],
+            MIN_TX_FEE_ATOMIC,
+            &miner.address(),
+        )
+        .unwrap();
+        let mut tampered = honest.clone();
+        tampered.outputs[0].recipient_address = thief.address();
+        let blk = make_block(&chain, &miner.address(), ts, vec![tampered], 0);
+        assert!(matches!(
+            chain.apply_block(&blk, ts),
+            Err(BlockValidationError::TransactionError {
+                source: TxValidationError::InvalidInputSignature(0),
+                ..
+            })
+        ));
+
+        // A fee below the minimum.
+        let mut cheap = honest.clone();
+        cheap.fee_atomic = MIN_TX_FEE_ATOMIC - 1;
+        let blk = make_block(&chain, &miner.address(), ts, vec![cheap], 0);
+        assert!(matches!(
+            chain.apply_block(&blk, ts),
+            Err(BlockValidationError::TransactionError {
+                source: TxValidationError::FeeBelowMinimum { .. },
+                ..
+            })
+        ));
+
+        assert_eq!(chain.tip_hash, tip);
+        assert_eq!(chain.total_utxo_value(), chain.total_minted_atomic);
+    }
+
+    #[test]
+    fn test_security_immature_coinbase_and_amount_overflow() {
+        let miner = QuantumKeypair::generate();
+        let (mut chain, mut ts, coinbases) = mined_chain(&miner, 5);
+        ts += TARGET_BLOCK_TIME_SECS;
+
+        // Spending a coinbase before 100 blocks have passed.
+        let early = build_payment(
+            &miner,
+            &[coinbases[0]],
+            vec![TxOutput::normal(&miner.address(), KOV)],
+            MIN_TX_FEE_ATOMIC,
+            &miner.address(),
+        )
+        .unwrap();
+        let blk = make_block(&chain, &miner.address(), ts, vec![early], 0);
+        assert!(matches!(
+            chain.apply_block(&blk, ts),
+            Err(BlockValidationError::TransactionError {
+                source: TxValidationError::ImmatureCoinbase { .. },
+                ..
+            })
+        ));
+
+        // Outputs whose sum overflows 64 bits must be rejected without a panic.
+        let huge = dummy_tx(
+            1,
+            vec![
+                TxOutput::normal(&miner.address(), u64::MAX),
+                TxOutput::normal(&miner.address(), u64::MAX),
+            ],
+        );
+        assert!(huge.validate_structural_bounds().is_err());
+        assert!(huge
+            .validate_against_utxos(10, |_| None)
+            .is_err());
+    }
+
+    #[test]
+    fn test_security_pending_rules_in_blocks() {
+        let miner = QuantumKeypair::generate();
+        let alice = QuantumKeypair::generate();
+        let mallory = QuantumKeypair::generate();
+        let (mut chain, mut ts, coinbases) = mined_chain(&miner, COINBASE_MATURITY);
+        let funding = coinbases[0];
+        ts += TARGET_BLOCK_TIME_SECS;
+        let tip = chain.tip_hash;
+
+        // A pending transfer to an address that refuses pending transfers.
+        let valid_pending = build_payment(
+            &miner,
+            &[funding],
+            vec![TxOutput::pending(&alice.address(), KOV, &miner.address())],
+            PENDING_FEE_ATOMIC,
+            &miner.address(),
+        )
+        .unwrap();
+        // (The builder refuses invalid transactions, so we alter a valid one after building.)
+        let mut refused = valid_pending.clone();
+        refused.outputs[0].recipient_address = alice.address_direct_only();
+        let blk = make_block(&chain, &miner.address(), ts, vec![refused], 0);
+        assert!(matches!(
+            chain.apply_block(&blk, ts),
+            Err(BlockValidationError::TransactionError {
+                source: TxValidationError::RecipientRefusesPending(0),
+                ..
+            })
+        ));
+
+        // A pending transfer below the 1 KOV minimum (anti-spam).
+        let mut tiny = valid_pending.clone();
+        tiny.outputs[0].amount_atomic = KOV / 2;
+        let blk = make_block(&chain, &miner.address(), ts, vec![tiny], 0);
+        assert!(matches!(
+            chain.apply_block(&blk, ts),
+            Err(BlockValidationError::TransactionError {
+                source: TxValidationError::PendingBelowMinimum(0),
+                ..
+            })
+        ));
+
+        // A pending transfer with the ordinary (too low) fee.
+        let mut cheap = valid_pending.clone();
+        cheap.fee_atomic = MIN_TX_FEE_ATOMIC;
+        let blk = make_block(&chain, &miner.address(), ts, vec![cheap], 0);
+        assert!(matches!(
+            chain.apply_block(&blk, ts),
+            Err(BlockValidationError::TransactionError {
+                source: TxValidationError::FeeBelowMinimum { .. },
+                ..
+            })
+        ));
+        assert_eq!(chain.tip_hash, tip);
+
+        // A valid pending transfer, then a stranger tries to accept it.
+        let create = build_payment(
+            &miner,
+            &[funding],
+            vec![TxOutput::pending(&alice.address(), KOV, &miner.address())],
+            PENDING_FEE_ATOMIC,
+            &miner.address(),
+        )
+        .unwrap();
+        let pending_op = OutPoint {
+            txid: create.txid(),
+            vout: 0,
+        };
+        let blk = make_block(&chain, &miner.address(), ts, vec![create], 0);
+        chain.apply_block(&blk, ts).expect("valid pending transfer");
+
+        ts += TARGET_BLOCK_TIME_SECS;
+        let stranger = build_payment(
+            &mallory,
+            &[SpendInput {
+                outpoint: pending_op,
+                amount_atomic: KOV,
+            }],
+            vec![],
+            MIN_TX_FEE_ATOMIC,
+            &mallory.address(),
+        )
+        .unwrap();
+        let tip = chain.tip_hash;
+        let blk = make_block(&chain, &miner.address(), ts, vec![stranger], 0);
+        assert!(matches!(
+            chain.apply_block(&blk, ts),
+            Err(BlockValidationError::TransactionError {
+                source: TxValidationError::InputOwnerMismatch(0),
+                ..
+            })
+        ));
+        assert_eq!(chain.tip_hash, tip);
+        assert_eq!(chain.total_utxo_value(), chain.total_minted_atomic);
+    }
+
     #[test]
     fn test_embedded_genesis_reports_a_clear_error_when_missing() {
         // While src/genesis.json is the placeholder, loading must fail with a helpful message.
