@@ -46,7 +46,10 @@ impl fmt::Display for StorageError {
                 write!(f, "storage serialization error: {}", msg)
             }
             StorageError::DatabaseLocked => {
-                write!(f, "storage directory is already locked by an active node instance")
+                write!(
+                    f,
+                    "storage directory is already locked by an active node instance"
+                )
             }
             StorageError::CorruptedMagicBytes => write!(f, "invalid storage envelope magic bytes"),
             StorageError::ChecksumMismatch => {
@@ -76,30 +79,60 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
+// On-disk record layout (raw bytes, NOT JSON-escaped):
+//   [8 bytes magic][4 bytes header length, big-endian][small JSON header][raw payload]
+// The payload (block / state / index JSON) is stored as-is. Earlier versions wrapped it in a
+// JSON array of numbers, which made every byte cost about 3.5 bytes on disk.
+
 #[derive(Serialize, Deserialize)]
 struct BlockEnvelope {
-    magic: [u8; 8],
     height: u64,
     block_hash: String,
     checksum: [u8; 32],
-    payload_json: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StateEnvelope {
-    magic: [u8; 8],
     tip_height: u64,
     tip_hash: String,
     checksum: [u8; 32],
-    state_json: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct HashIndexEnvelope {
-    magic: [u8; 8],
     entry_count: u64,
     checksum: [u8; 32],
-    index_json: Vec<u8>,
+}
+
+fn encode_frame(header: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(STORAGE_MAGIC.len() + 4 + header.len() + payload.len());
+    out.extend_from_slice(&STORAGE_MAGIC);
+    out.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    out.extend_from_slice(header);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Splits a record into (header bytes, payload bytes), checking the magic and the lengths.
+fn decode_frame(raw: &[u8]) -> Result<(&[u8], &[u8]), StorageError> {
+    let magic_len = STORAGE_MAGIC.len();
+    if raw.len() < magic_len + 4 || raw[..magic_len] != STORAGE_MAGIC {
+        return Err(StorageError::CorruptedMagicBytes);
+    }
+    let header_len = u32::from_be_bytes([
+        raw[magic_len],
+        raw[magic_len + 1],
+        raw[magic_len + 2],
+        raw[magic_len + 3],
+    ]) as usize;
+    let header_start = magic_len + 4;
+    let header_end = header_start
+        .checked_add(header_len)
+        .ok_or(StorageError::ChecksumMismatch)?;
+    if header_end > raw.len() {
+        return Err(StorageError::ChecksumMismatch);
+    }
+    Ok((&raw[header_start..header_end], &raw[header_end..]))
 }
 
 /// Validates that a block hash is strictly 64 lowercase hexadecimal characters,
@@ -685,7 +718,7 @@ where
         };
 
         let (tip_height, tip_hash) = if state_file.exists() {
-            let env = Self::read_state_envelope(&state_file)?;
+            let (env, _payload) = Self::read_state_envelope(&state_file)?;
             (Some(env.tip_height), Some(env.tip_hash))
         } else {
             (None, None)
@@ -707,9 +740,8 @@ where
                     Self::write_hash_index(&index_file, &hash_to_height)?;
                 }
 
-                let expected_count = max_h
-                    .checked_add(1)
-                    .ok_or(StorageError::ChecksumMismatch)? as usize;
+                let expected_count =
+                    max_h.checked_add(1).ok_or(StorageError::ChecksumMismatch)? as usize;
                 if hash_to_height.len() != expected_count {
                     return Err(StorageError::ChainContinuityBroken {
                         height: max_h,
@@ -734,7 +766,7 @@ where
                             reason: "missing block file on disk".to_string(),
                         });
                     }
-                    let env = Self::read_block_envelope(&path, h)?;
+                    let (env, _payload) = Self::read_block_envelope(&path, h)?;
                     match hash_to_height.get(&env.block_hash) {
                         Some(&indexed_h) if indexed_h == h => {}
                         _ => {
@@ -809,36 +841,34 @@ where
             ));
         }
 
-        let payload_json =
-            serde_json::to_vec(block).map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let payload_json = serde_json::to_vec(block)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
         let block_checksum = compute_block_checksum(height, block_hash, &payload_json);
         let block_env = BlockEnvelope {
-            magic: STORAGE_MAGIC,
             height,
             block_hash: block_hash.to_string(),
             checksum: block_checksum,
-            payload_json,
         };
-        let encoded_block = serde_json::to_vec(&block_env)
+        let block_header = serde_json::to_vec(&block_env)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let encoded_block = encode_frame(&block_header, &payload_json);
         atomic_write_bytes(&self.block_file_path(height), &encoded_block)?;
 
         let mut next_index = self.hash_to_height.clone();
         next_index.insert(block_hash.to_string(), height);
         Self::write_hash_index(&self.index_file, &next_index)?;
 
-        let state_json =
-            serde_json::to_vec(state).map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let state_json = serde_json::to_vec(state)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
         let state_checksum = compute_state_checksum(height, block_hash, &state_json);
         let state_env = StateEnvelope {
-            magic: STORAGE_MAGIC,
             tip_height: height,
             tip_hash: block_hash.to_string(),
             checksum: state_checksum,
-            state_json,
         };
-        let encoded_state = serde_json::to_vec(&state_env)
+        let state_header = serde_json::to_vec(&state_env)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let encoded_state = encode_frame(&state_header, &state_json);
         atomic_write_bytes(&self.state_file, &encoded_state)?;
 
         self.hash_to_height = next_index;
@@ -852,8 +882,8 @@ where
         if !path.exists() {
             return Err(StorageError::BlockNotFound);
         }
-        let env = Self::read_block_envelope(&path, height)?;
-        serde_json::from_slice(&env.payload_json)
+        let (_env, payload) = Self::read_block_envelope(&path, height)?;
+        serde_json::from_slice(&payload)
             .map_err(|e| StorageError::SerializationError(e.to_string()))
     }
 
@@ -870,8 +900,8 @@ where
         if !self.state_file.exists() {
             return Err(StorageError::StateNotFound);
         }
-        let env = Self::read_state_envelope(&self.state_file)?;
-        let state: S = serde_json::from_slice(&env.state_json)
+        let (env, payload) = Self::read_state_envelope(&self.state_file)?;
+        let state: S = serde_json::from_slice(&payload)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
         Ok((env.tip_height, env.tip_hash, state))
     }
@@ -880,25 +910,25 @@ where
         self.blocks_dir.join(format!("height_{:012}.dat", height))
     }
 
-    fn read_block_envelope(path: &Path, expected_height: u64) -> Result<BlockEnvelope, StorageError> {
+    fn read_block_envelope(
+        path: &Path,
+        expected_height: u64,
+    ) -> Result<(BlockEnvelope, Vec<u8>), StorageError> {
         let raw = read_bounded_file(path)?;
-        let env: BlockEnvelope = serde_json::from_slice(&raw)
+        let (header, payload) = decode_frame(&raw)?;
+        let env: BlockEnvelope = serde_json::from_slice(header)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
 
-        if env.magic != STORAGE_MAGIC {
-            return Err(StorageError::CorruptedMagicBytes);
-        }
         if env.height != expected_height {
             return Err(StorageError::ChecksumMismatch);
         }
         validate_canonical_hash(&env.block_hash)?;
 
-        let expected_checksum =
-            compute_block_checksum(env.height, &env.block_hash, &env.payload_json);
+        let expected_checksum = compute_block_checksum(env.height, &env.block_hash, payload);
         if env.checksum != expected_checksum {
             return Err(StorageError::ChecksumMismatch);
         }
-        Ok(env)
+        Ok((env, payload.to_vec()))
     }
 
     fn write_hash_index(
@@ -910,30 +940,27 @@ where
         let entry_count = index.len() as u64;
         let checksum = compute_index_checksum(entry_count, &index_json);
         let env = HashIndexEnvelope {
-            magic: STORAGE_MAGIC,
             entry_count,
             checksum,
-            index_json,
         };
-        let encoded = serde_json::to_vec(&env)
+        let header = serde_json::to_vec(&env)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let encoded = encode_frame(&header, &index_json);
         atomic_write_bytes(index_file, &encoded)
     }
 
     fn read_hash_index(index_file: &Path) -> Result<BTreeMap<String, u64>, StorageError> {
         let raw = read_bounded_file(index_file)?;
-        let env: HashIndexEnvelope = serde_json::from_slice(&raw)
+        let (header, index_json) = decode_frame(&raw)?;
+        let env: HashIndexEnvelope = serde_json::from_slice(header)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
 
-        if env.magic != STORAGE_MAGIC {
-            return Err(StorageError::CorruptedMagicBytes);
-        }
-        let expected_checksum = compute_index_checksum(env.entry_count, &env.index_json);
+        let expected_checksum = compute_index_checksum(env.entry_count, index_json);
         if env.checksum != expected_checksum {
             return Err(StorageError::ChecksumMismatch);
         }
 
-        let map: BTreeMap<String, u64> = serde_json::from_slice(&env.index_json)
+        let map: BTreeMap<String, u64> = serde_json::from_slice(index_json)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
 
         if (map.len() as u64) != env.entry_count {
@@ -945,22 +972,19 @@ where
         Ok(map)
     }
 
-    fn read_state_envelope(state_file: &Path) -> Result<StateEnvelope, StorageError> {
+    fn read_state_envelope(state_file: &Path) -> Result<(StateEnvelope, Vec<u8>), StorageError> {
         let raw = read_bounded_file(state_file)?;
-        let env: StateEnvelope = serde_json::from_slice(&raw)
+        let (header, payload) = decode_frame(&raw)?;
+        let env: StateEnvelope = serde_json::from_slice(header)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
 
-        if env.magic != STORAGE_MAGIC {
-            return Err(StorageError::CorruptedMagicBytes);
-        }
         validate_canonical_hash(&env.tip_hash)?;
 
-        let expected_checksum =
-            compute_state_checksum(env.tip_height, &env.tip_hash, &env.state_json);
+        let expected_checksum = compute_state_checksum(env.tip_height, &env.tip_hash, payload);
         if env.checksum != expected_checksum {
             return Err(StorageError::ChecksumMismatch);
         }
-        Ok(env)
+        Ok((env, payload.to_vec()))
     }
 }
 
@@ -1009,8 +1033,7 @@ pub fn verify_storage_subsystem() -> Result<(), StorageError> {
     };
 
     {
-        let mut store =
-            NodeStorage::<StorageProbeRecord, StorageProbeRecord>::open(guard.path())?;
+        let mut store = NodeStorage::<StorageProbeRecord, StorageProbeRecord>::open(guard.path())?;
         store.commit_block_and_state(0, genesis_hash, &genesis, &genesis)?;
     }
 
@@ -1194,7 +1217,11 @@ mod tests {
             }
         }
 
-        assert_eq!(winners.len(), 1, "exactly one contender must acquire the lock");
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one contender must acquire the lock"
+        );
         assert_eq!(locked_rejections, thread_count - 1);
 
         let foreign_token = "999999999:999:999";
@@ -1332,7 +1359,9 @@ mod tests {
             .unwrap();
         assert!(matches!(
             err,
-            StorageError::ChecksumMismatch | StorageError::SerializationError(_)
+            StorageError::ChecksumMismatch
+                | StorageError::SerializationError(_)
+                | StorageError::CorruptedMagicBytes
         ));
 
         fs::remove_file(&block0_file).unwrap();
@@ -1389,6 +1418,30 @@ mod tests {
     }
 
     #[test]
+    fn test_block_file_is_stored_without_size_blowup() {
+        let guard = TempDirGuard::new("kovium_test_size").expect("temp dir creation failed");
+        let mut db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
+        let b0 = MockBlock {
+            height: 0,
+            nonce: 123_456_789,
+            tx_count: 77,
+        };
+        let s0 = MockChainState {
+            total_minted: 1_200_000_000,
+            utxo_count: 1,
+        };
+        let h0 = sample_hash(0x21);
+        db.commit_block_and_state(0, &h0, &b0, &s0).unwrap();
+
+        let payload_len = serde_json::to_vec(&b0).unwrap().len();
+        let file = guard.path().join("blocks").join("height_000000000000.dat");
+        let on_disk = fs::metadata(&file).unwrap().len() as usize;
+        // payload + magic + length + small header, far below the old 3.5x blow-up
+        assert!(on_disk < payload_len + 250, "on disk {} payload {}", on_disk, payload_len);
+        assert_eq!(db.load_block_by_height(0).unwrap(), b0);
+    }
+
+    #[test]
     fn test_adversarial_inputs_and_height_enforcement() {
         let guard = TempDirGuard::new("kovium_test_adv").expect("temp dir creation failed");
         let mut db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
@@ -1417,14 +1470,20 @@ mod tests {
         let h0 = sample_hash(0x44);
         assert!(matches!(
             db.commit_block_and_state(1, &h0, &b0, &s0),
-            Err(StorageError::InvalidHeightSequence { expected: 0, got: 1 })
+            Err(StorageError::InvalidHeightSequence {
+                expected: 0,
+                got: 1
+            })
         ));
 
         db.commit_block_and_state(0, &h0, &b0, &s0).unwrap();
 
         assert!(matches!(
             db.commit_block_and_state(0, &h0, &b0, &s0),
-            Err(StorageError::InvalidHeightSequence { expected: 1, got: 0 })
+            Err(StorageError::InvalidHeightSequence {
+                expected: 1,
+                got: 0
+            })
         ));
     }
 }

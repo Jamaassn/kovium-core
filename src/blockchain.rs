@@ -881,12 +881,12 @@ mod tests {
                         txid: [0u8; 32],
                         vout: 0,
                     },
-                    sender_pubkey: Vec::new(),
-                    signature: Vec::new(),
                 })
                 .collect(),
             outputs,
             fee_atomic: 0,
+            sender_pubkey: Vec::new(),
+            signature: Vec::new(),
         }
     }
 

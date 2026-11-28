@@ -14,3 +14,4 @@ kovium_notes.json
 # Editor / OS
 .DS_Store
 *.swp
+*.zip

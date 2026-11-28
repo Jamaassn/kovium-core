@@ -3,7 +3,7 @@
 Independent proof-of-work cryptocurrency written in Rust.
 
 - **Transparent UTXO model** (like Bitcoin): amounts and addresses are public.
-- **ML-DSA-65 signatures** (NIST FIPS 204, post-quantum) on every input. Note: this protects the
+- **ML-DSA-65 signatures** (NIST FIPS 204, post-quantum): one public key and one signature per transaction (all inputs must belong to the same key), which keeps transactions small. Note: this protects the
   *signatures* against quantum attacks. It does not make the whole system "quantum-proof"
   (the SHA3-256 proof-of-work and every other part are still ordinary cryptography).
 - **Built-in reversible ("pending") transfer**: the sender may mark a transfer as pending.

@@ -270,14 +270,12 @@ impl UtxoEntry {
     }
 }
 
-/// Transaction input spending an existing UTXO with a post-quantum ML-DSA-65 signature.
+/// Transaction input: a reference to the unspent output being spent. The public key and the
+/// post-quantum signature that authorise it are stored once per transaction, not per input,
+/// because they are large (about 5 KB) and identical for every input.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TxInput {
     pub previous_outpoint: OutPoint,
-    #[serde(with = "hex_bytes")]
-    pub sender_pubkey: Vec<u8>,
-    #[serde(with = "hex_bytes")]
-    pub signature: Vec<u8>,
 }
 
 /// Kind of a transaction output.
@@ -347,6 +345,12 @@ pub struct Transaction {
     pub inputs: Vec<TxInput>,
     pub outputs: Vec<TxOutput>,
     pub fee_atomic: u64,
+    /// ML-DSA-65 public key of the spender. Every input must belong to this key.
+    #[serde(with = "hex_bytes")]
+    pub sender_pubkey: Vec<u8>,
+    /// One ML-DSA-65 signature over the signing digest, covering all inputs and outputs.
+    #[serde(with = "hex_bytes")]
+    pub signature: Vec<u8>,
 }
 
 impl Transaction {
@@ -398,19 +402,17 @@ impl Transaction {
         let expected_pk_len = public_key_bytes();
         let expected_sig_len = signature_bytes();
 
-        for (idx, inp) in self.inputs.iter().enumerate() {
-            if inp.sender_pubkey.len() != expected_pk_len {
-                return Err(TxValidationError::MalformedPublicKeyLength {
-                    input_idx: idx,
-                    actual: inp.sender_pubkey.len(),
-                });
-            }
-            if inp.signature.len() != expected_sig_len {
-                return Err(TxValidationError::MalformedSignatureLength {
-                    input_idx: idx,
-                    actual: inp.signature.len(),
-                });
-            }
+        if self.sender_pubkey.len() != expected_pk_len {
+            return Err(TxValidationError::MalformedPublicKeyLength {
+                input_idx: 0,
+                actual: self.sender_pubkey.len(),
+            });
+        }
+        if self.signature.len() != expected_sig_len {
+            return Err(TxValidationError::MalformedSignatureLength {
+                input_idx: 0,
+                actual: self.signature.len(),
+            });
         }
 
         for (idx, out) in self.outputs.iter().enumerate() {
@@ -455,12 +457,13 @@ impl Transaction {
         hasher.update(DOMAIN_TX_DIGEST_V2);
         hasher.update([self.version]);
 
+        hasher.update((self.sender_pubkey.len() as u64).to_le_bytes());
+        hasher.update(&self.sender_pubkey);
+
         hasher.update((self.inputs.len() as u64).to_le_bytes());
         for inp in &self.inputs {
             hasher.update(inp.previous_outpoint.txid);
             hasher.update(inp.previous_outpoint.vout.to_le_bytes());
-            hasher.update((inp.sender_pubkey.len() as u64).to_le_bytes());
-            hasher.update(&inp.sender_pubkey);
         }
 
         hasher.update((self.outputs.len() as u64).to_le_bytes());
@@ -487,10 +490,8 @@ impl Transaction {
         let mut hasher = Sha3_256::new();
         hasher.update(DOMAIN_TXID_V2);
         hasher.update(self.raw_signing_digest());
-        for inp in &self.inputs {
-            hasher.update((inp.signature.len() as u64).to_le_bytes());
-            hasher.update(&inp.signature);
-        }
+        hasher.update((self.signature.len() as u64).to_le_bytes());
+        hasher.update(&self.signature);
         hasher.finalize().into()
     }
 
@@ -498,7 +499,7 @@ impl Transaction {
     /// 1. O(1) structural and byte-size bounds check.
     /// 2. Duplicate-input, UTXO existence, coinbase maturity, pending phase and ownership checks.
     /// 3. Exact conservation: sum of inputs == sum of outputs + fee.
-    /// 4. Post-quantum ML-DSA-65 signature verification on every input.
+    /// 4. One post-quantum ML-DSA-65 signature verification for the whole transaction.
     ///
     /// `current_height` is the height of the block that would contain this transaction.
     pub fn validate_against_utxos<F>(
@@ -547,7 +548,7 @@ impl Transaction {
                     PendingPhase::Refund => refund,
                 },
             };
-            if !verify_pubkey_matches_address(&inp.sender_pubkey, authorized_address) {
+            if !verify_pubkey_matches_address(&self.sender_pubkey, authorized_address) {
                 return Err(TxValidationError::InputOwnerMismatch(idx));
             }
 
@@ -567,11 +568,9 @@ impl Transaction {
             });
         }
 
-        // Stage 4: verify post-quantum signatures on all inputs
-        for (idx, inp) in self.inputs.iter().enumerate() {
-            if !verify_transaction_signature(&inp.sender_pubkey, &digest, &inp.signature) {
-                return Err(TxValidationError::InvalidInputSignature(idx));
-            }
+        // Stage 4: verify the single post-quantum signature that covers every input
+        if !verify_transaction_signature(&self.sender_pubkey, &digest, &self.signature) {
+            return Err(TxValidationError::InvalidInputSignature(0));
         }
 
         Ok(resolved_utxos)
@@ -716,8 +715,6 @@ pub fn build_payment(
         .iter()
         .map(|i| TxInput {
             previous_outpoint: i.outpoint,
-            sender_pubkey: pk.clone(),
-            signature: vec![0u8; signature_bytes()],
         })
         .collect();
 
@@ -726,6 +723,8 @@ pub fn build_payment(
         inputs: tx_inputs,
         outputs: all_outputs,
         fee_atomic,
+        sender_pubkey: pk,
+        signature: vec![0u8; signature_bytes()],
     };
 
     let digest = tx
@@ -734,9 +733,7 @@ pub fn build_payment(
     let signature = keypair
         .sign_transaction(&digest)
         .ok_or_else(|| "signing failed".to_string())?;
-    for inp in tx.inputs.iter_mut() {
-        inp.signature = signature.clone();
-    }
+    tx.signature = signature;
     Ok(tx)
 }
 
@@ -846,13 +843,13 @@ mod tests {
 
         // 5. DoS bounds: oversized key or signature fail before any hashing.
         let mut bad_pk = tx.clone();
-        bad_pk.inputs[0].sender_pubkey.push(0xFF);
+        bad_pk.sender_pubkey.push(0xFF);
         assert!(matches!(
             bad_pk.checked_signing_digest(),
             Err(TxValidationError::MalformedPublicKeyLength { .. })
         ));
         let mut bad_sig = tx.clone();
-        bad_sig.inputs[0].signature.pop();
+        bad_sig.signature.pop();
         assert!(matches!(
             bad_sig.checked_signing_digest(),
             Err(TxValidationError::MalformedSignatureLength { .. })
@@ -868,7 +865,7 @@ mod tests {
 
         // 7. A signature from another key is rejected.
         let mut forged = tx.clone();
-        forged.inputs[0].signature = attacker.sign_transaction(&digest).unwrap();
+        forged.signature = attacker.sign_transaction(&digest).unwrap();
         assert_eq!(
             forged.validate_against_utxos(10, lookup),
             Err(TxValidationError::InvalidInputSignature(0))
@@ -876,7 +873,7 @@ mod tests {
 
         // 8. An attacker cannot spend the sender's coins with his own key.
         let mut stolen = tx.clone();
-        stolen.inputs[0].sender_pubkey = attacker.public_key_bytes();
+        stolen.sender_pubkey = attacker.public_key_bytes();
         assert_eq!(
             stolen.validate_against_utxos(10, lookup),
             Err(TxValidationError::InputOwnerMismatch(0))
@@ -1168,6 +1165,83 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(plain.kind, OutputKind::Normal);
+    }
+
+    #[test]
+    fn test_one_signature_covers_many_inputs_and_saves_space() {
+        let kp = QuantumKeypair::generate();
+        let other = QuantumKeypair::generate();
+        let n = 10usize;
+        let mut utxo_set = HashMap::new();
+        let mut spends = Vec::new();
+        for i in 0..n {
+            let o = op(0x40 + i as u8);
+            utxo_set.insert(o, normal_utxo(o, &kp.address(), KOV));
+            spends.push(SpendInput {
+                outpoint: o,
+                amount_atomic: KOV,
+            });
+        }
+        let tx = build_payment(
+            &kp,
+            &spends,
+            vec![TxOutput::normal(&other.address(), 5 * KOV)],
+            MIN_TX_FEE_ATOMIC,
+            &kp.address(),
+        )
+        .unwrap();
+        assert_eq!(tx.inputs.len(), n);
+        let lookup = |o: &OutPoint| utxo_set.get(o).cloned();
+        tx.validate_against_utxos(10, lookup).expect("valid multi-input tx");
+
+        // One public key plus one signature, not ten of each: roughly 5.3 KB, not 53 KB
+        // (JSON hex is twice that, so the whole transaction stays under 15 KB).
+        let json = serde_json::to_vec(&tx).unwrap();
+        assert!(json.len() < 15_000, "tx json too large: {}", json.len());
+
+        // Tampering with any input after signing breaks the signature.
+        let mut swapped = tx.clone();
+        swapped.inputs[0].previous_outpoint = op(0x99);
+        utxo_set.insert(op(0x99), normal_utxo(op(0x99), &kp.address(), KOV));
+        let lookup2 = |o: &OutPoint| utxo_set.get(o).cloned();
+        assert_eq!(
+            swapped.validate_against_utxos(10, lookup2),
+            Err(TxValidationError::InvalidInputSignature(0))
+        );
+    }
+
+    #[test]
+    fn test_inputs_of_two_different_owners_are_rejected() {
+        let a = QuantumKeypair::generate();
+        let b = QuantumKeypair::generate();
+        let oa = op(0x61);
+        let ob = op(0x62);
+        let mut utxo_set = HashMap::new();
+        utxo_set.insert(oa, normal_utxo(oa, &a.address(), KOV));
+        utxo_set.insert(ob, normal_utxo(ob, &b.address(), KOV));
+        // `a` signs a transaction that also spends b's coin: ownership check must fail.
+        let tx = build_payment(
+            &a,
+            &[
+                SpendInput {
+                    outpoint: oa,
+                    amount_atomic: KOV,
+                },
+                SpendInput {
+                    outpoint: ob,
+                    amount_atomic: KOV,
+                },
+            ],
+            vec![TxOutput::normal(&a.address(), KOV)],
+            MIN_TX_FEE_ATOMIC,
+            &a.address(),
+        )
+        .unwrap();
+        let lookup = |o: &OutPoint| utxo_set.get(o).cloned();
+        assert_eq!(
+            tx.validate_against_utxos(10, lookup),
+            Err(TxValidationError::InputOwnerMismatch(1))
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 4-byte network magic identifying Kovium mainnet P2P traffic.
 pub const KOVIUM_P2P_MAGIC: [u8; 4] = *b"KOV1";
-pub const P2P_PROTOCOL_VERSION: u32 = 2;
+pub const P2P_PROTOCOL_VERSION: u32 = 3;
 
 /// Strict DoS and resource boundaries for untrusted P2P peers.
 pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
