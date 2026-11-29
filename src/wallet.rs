@@ -12,7 +12,7 @@
 //!   --send <kov1 address> <amount>        send coins directly (amount in KOV, example 2.5)
 //!   --send-pending <kov1 address> <amount>  send a reversible transfer (24 h to accept)
 //!   --accept                              accept all pending transfers waiting for you
-//!   --reclaim                             take back your own pending transfers that were not accepted
+//!   --reclaim                             (not needed) unaccepted pending transfers return automatically
 
 use crate::crypto::{address_accepts_pending, validate_address, QuantumKeypair};
 use crate::transaction::{
@@ -453,7 +453,7 @@ fn cmd_send(to: &str, amount_text: &str, pending: bool) -> Result<(), String> {
     println!("Amount         : {} KOV  (fee {} KOV)", format_kov(amount), format_kov(fee));
     if pending {
         println!(
-            "Pending: the receiver has about {} blocks (24 hours) to accept. Otherwise you can take it back with --reclaim.",
+            "Pending: the receiver has about {} blocks (24 hours) to accept. If not accepted, the coins return to you automatically.",
             PENDING_WINDOW_BLOCKS
         );
     }
@@ -512,7 +512,7 @@ pub fn run_cli(args: &[String]) -> Option<i32> {
     } else if find("--accept").is_some() {
         cmd_settle(true)
     } else if find("--reclaim").is_some() {
-        cmd_settle(false)
+        Err("nothing to reclaim by hand: pending transfers that are not accepted return to you automatically".to_string())
     } else if let Some(i) = find("--send-pending") {
         match (args.get(i + 1), args.get(i + 2)) {
             (Some(to), Some(amount)) => cmd_send(to, amount, true),
@@ -634,9 +634,10 @@ mod tests {
         .unwrap();
         assert!(early_refund.validate_against_utxos(200, &lookup_p).is_err());
 
-        // After window + lock the sender can reclaim, and the receiver can no longer accept.
+        // After window + lock nobody can spend it by transaction: the network itself returns
+        // the coins to the sender (tested in blockchain.rs).
         let late = 100 + PENDING_WINDOW_BLOCKS + crate::transaction::PENDING_LOCK_BLOCKS + 1;
-        early_refund.validate_against_utxos(late, &lookup_p).expect("refund must validate");
+        assert!(early_refund.validate_against_utxos(late, &lookup_p).is_err());
         assert!(accept.validate_against_utxos(late, &lookup_p).is_err());
     }
 

@@ -6,7 +6,8 @@
 //! * An output is either `Normal` (final at once) or `Pending` (a reversible transfer):
 //!     - claim phase  (first `PENDING_WINDOW_BLOCKS` blocks): only the RECIPIENT can spend it;
 //!     - lock phase   (next `PENDING_LOCK_BLOCKS` blocks): NOBODY can spend it;
-//!     - refund phase (after that): only the REFUND address (the sender) can spend it.
+//!     - refund phase (after that): no transaction can spend it any more. The very first block
+//!       of this phase automatically returns the coins to the sender (see `apply_block`).
 //!   The phases follow block heights only, so no two parties can ever race at the boundary.
 
 use crate::config::MAX_SUPPLY_ATOMIC;
@@ -225,7 +226,8 @@ pub enum PendingPhase {
     Claim,
     /// Nobody can spend the output.
     Lock,
-    /// Only the refund address (the sender) can spend the output.
+    /// Expired: no transaction can spend it; the network returns the coins to the sender
+    /// automatically in the first block of this phase.
     Refund,
 }
 
@@ -540,12 +542,13 @@ impl Transaction {
             // Who may spend this output right now?
             let authorized_address: &String = match &utxo.refund_address {
                 None => &utxo.owner_address,
-                Some(refund) => match pending_phase(utxo.created_height, current_height) {
+                Some(_) => match pending_phase(utxo.created_height, current_height) {
                     PendingPhase::Claim => &utxo.owner_address,
-                    PendingPhase::Lock => {
+                    // Lock: nobody. Refund: the network itself returns the coins to the
+                    // sender at the start of this block, so no transaction may touch them.
+                    PendingPhase::Lock | PendingPhase::Refund => {
                         return Err(TxValidationError::PendingLocked(inp.previous_outpoint));
                     }
-                    PendingPhase::Refund => refund,
                 },
             };
             if !verify_pubkey_matches_address(&self.sender_pubkey, authorized_address) {
@@ -1105,19 +1108,19 @@ mod tests {
             }
         }
 
-        // Refund phase: only the sender, the recipient can never claim again.
+        // Refund phase: the network returns the coins by itself, so NO transaction may spend
+        // them any more (not the recipient, not the sender, not a stranger).
         for h in [first_refund, first_refund + 1, first_refund + 1_000_000] {
-            assert!(by_sender.validate_against_utxos(h, lookup).is_ok(), "sender at {}", h);
-            assert_eq!(
-                by_recipient.validate_against_utxos(h, lookup),
-                Err(TxValidationError::InputOwnerMismatch(0)),
-                "recipient must NOT spend after the window (height {})",
-                h
-            );
-            assert_eq!(
-                by_stranger.validate_against_utxos(h, lookup),
-                Err(TxValidationError::InputOwnerMismatch(0))
-            );
+            for tx in [&by_recipient, &by_sender, &by_stranger] {
+                assert!(
+                    matches!(
+                        tx.validate_against_utxos(h, lookup),
+                        Err(TxValidationError::PendingLocked(_))
+                    ),
+                    "nobody may spend in the refund phase (height {})",
+                    h
+                );
+            }
         }
     }
 

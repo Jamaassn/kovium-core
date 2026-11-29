@@ -728,7 +728,7 @@ fn dispatch_json_rpc(body: &[u8], context: &Arc<Mutex<RpcNodeContext>>) -> JsonR
                             (PENDING_WINDOW_BLOCKS + PENDING_LOCK_BLOCKS + 1).saturating_sub(age),
                             false,
                         ),
-                        PendingPhase::Refund => (Some("refund"), 0, is_refund),
+                        PendingPhase::Refund => (Some("refund"), 0, false),
                     },
                 };
                 utxos.push(WalletUtxoView {

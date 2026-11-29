@@ -8,7 +8,8 @@ Independent proof-of-work cryptocurrency written in Rust.
   (the SHA3-256 proof-of-work and every other part are still ordinary cryptography).
 - **Built-in reversible ("pending") transfer**: the sender may mark a transfer as pending.
   The receiver has 24 hours (2,880 blocks) to accept it; otherwise, after a short lock gap
-  (10 blocks) the coins return to the sender. Addresses can refuse pending transfers
+  (10 blocks) the network itself returns the coins to the sender, in the next block, with no
+  action and no fee (so nothing stays pending forever). Addresses can refuse pending transfers
   (use the "direct only" address, useful for exchanges and bots).
 - 30 second blocks, halving every 6 years, hard cap 24,000,000 KOV, 8 decimals.
 
@@ -29,7 +30,7 @@ Commit the generated `src/genesis.json`. Every node must use the same file.
 ## Wallet commands
 ```
 --wallet-new  --wallet-address  --wallet-address-direct  --balance
---send <addr> <amount>   --send-pending <addr> <amount>   --accept   --reclaim
+--send <addr> <amount>   --send-pending <addr> <amount>   --accept
 ```
 Set `KOVIUM_RPC_TOKEN` to a long random secret (the node and wallet must use the same value).
 Never upload `kovium_wallet.json`.

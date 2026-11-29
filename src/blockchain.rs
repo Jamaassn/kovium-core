@@ -225,6 +225,23 @@ pub struct BlockchainState {
     /// Number of pending outputs per recipient inside `pending_window`.
     #[serde(default)]
     pub pending_counts: BTreeMap<String, u32>,
+    /// Pending outputs grouped by the height of the block in which the network will return
+    /// them to the sender automatically if nobody accepted them (see `apply_block`).
+    #[serde(default)]
+    pub pending_expiry: BTreeMap<u64, Vec<OutPoint>>,
+}
+
+/// Outpoint of the ordinary output that replaces an expired pending output. It is derived
+/// from the expired outpoint, so every node computes the same value.
+pub fn sweep_outpoint(expired: &OutPoint) -> OutPoint {
+    let mut h = Sha3_256::new();
+    h.update(b"KOVIUM_PENDING_SWEEP_V1");
+    h.update(expired.txid);
+    h.update(expired.vout.to_le_bytes());
+    OutPoint {
+        txid: h.finalize().into(),
+        vout: 0,
+    }
 }
 
 impl BlockchainState {
@@ -315,6 +332,7 @@ impl BlockchainState {
             genesis_hash: genesis.header.hash(),
             pending_window: VecDeque::new(),
             pending_counts: BTreeMap::new(),
+            pending_expiry: BTreeMap::new(),
         })
     }
 
@@ -521,6 +539,34 @@ impl BlockchainState {
         let mut total_fees_atomic: u64 = 0;
         let mut budget = BlockBudget::default();
         let mut block_pending_recipients: Vec<String> = Vec::new();
+        let mut block_pending_outpoints: Vec<OutPoint> = Vec::new();
+
+        // Automatic clean-up: pending transfers whose claim window and lock period are over
+        // and that were never accepted go back to the sender, by network rule, in this block.
+        // The expired output disappears and an ordinary output of the same amount, owned by the
+        // sender, takes its place. This happens before any transaction of the block, so the
+        // transactions already see the returned coins.
+        if let Some(expiring) = self.pending_expiry.get(&expected_height) {
+            for op in expiring {
+                if let Some(entry) = self.utxo_set.get(op) {
+                    if let Some(sender) = &entry.refund_address {
+                        let returned = sweep_outpoint(op);
+                        staged_new_utxos.insert(
+                            returned,
+                            UtxoEntry {
+                                outpoint: returned,
+                                owner_address: sender.clone(),
+                                amount_atomic: entry.amount_atomic,
+                                is_coinbase: false,
+                                created_height: expected_height,
+                                refund_address: None,
+                            },
+                        );
+                        spent_existing_utxos.insert(*op);
+                    }
+                }
+            }
+        }
 
         for (tx_idx, tx) in block.transactions.iter().enumerate() {
             // Cheap block-limit checks first (size, pending limits), then full validation.
@@ -555,6 +601,7 @@ impl BlockchainState {
                 };
                 if out.is_pending() {
                     block_pending_recipients.push(out.recipient_address.clone());
+                    block_pending_outpoints.push(op);
                 }
                 staged_new_utxos.insert(op, out.to_utxo(op, expected_height));
             }
@@ -595,6 +642,19 @@ impl BlockchainState {
         ));
 
         self.record_pending_outputs(expected_height, block_pending_recipients);
+
+        // Forget what was just cleaned up, and schedule the clean-up of the new pending outputs.
+        self.pending_expiry.remove(&expected_height);
+        if !block_pending_outpoints.is_empty() {
+            let sweep_height = expected_height
+                .saturating_add(PENDING_WINDOW_BLOCKS)
+                .saturating_add(PENDING_LOCK_BLOCKS)
+                .saturating_add(1);
+            self.pending_expiry
+                .entry(sweep_height)
+                .or_default()
+                .extend(block_pending_outpoints);
+        }
 
         if self.recent_timestamps.len() == MEDIAN_TIME_PAST_WINDOW {
             self.recent_timestamps.pop_front();
@@ -1156,6 +1216,106 @@ mod tests {
         assert_eq!(final_entry.refund_address, None);
         assert_eq!(final_entry.amount_atomic, pending_amount - MIN_TX_FEE_ATOMIC);
         assert_eq!(chain.total_utxo_value(), chain.total_minted_atomic);
+    }
+
+    #[test]
+    fn test_expired_pending_transfers_return_to_the_sender_automatically() {
+        let miner = QuantumKeypair::generate();
+        let alice = QuantumKeypair::generate();
+
+        let (mut chain, mut ts, coinbases) = mined_chain(&miner, COINBASE_MATURITY + 2);
+        let amount = KOV;
+
+        // Two pending transfers from the miner to Alice, in the same block.
+        let make_pending = |funding: SpendInput| {
+            build_payment(
+                &miner,
+                &[funding],
+                vec![TxOutput::pending(&alice.address(), amount, &miner.address())],
+                PENDING_FEE_ATOMIC,
+                &miner.address(),
+            )
+            .unwrap()
+        };
+        let tx_a = make_pending(coinbases[0]); // will expire
+        let tx_b = make_pending(coinbases[1]); // Alice will accept this one
+        let op_a = OutPoint { txid: tx_a.txid(), vout: 0 };
+        let op_b = OutPoint { txid: tx_b.txid(), vout: 0 };
+        // The first transaction pays the change to the miner as well; remember the miner's
+        // balance so we can check that only `amount` comes back.
+        ts += TARGET_BLOCK_TIME_SECS;
+        let blk = make_block(&chain, &miner.address(), ts, vec![tx_a, tx_b], 0);
+        chain.apply_block(&blk, ts).expect("pending creation must apply");
+        let created_at = chain.height;
+        assert!(chain.utxo_set.contains_key(&op_a) && chain.utxo_set.contains_key(&op_b));
+        assert_eq!(chain.total_utxo_value(), chain.total_minted_atomic);
+
+        // Alice accepts transfer B inside the claim window.
+        ts += TARGET_BLOCK_TIME_SECS;
+        let accept = build_payment(
+            &alice,
+            &[SpendInput { outpoint: op_b, amount_atomic: amount }],
+            vec![],
+            MIN_TX_FEE_ATOMIC,
+            &alice.address(),
+        )
+        .unwrap();
+        let accept_block = make_block(&chain, &miner.address(), ts, vec![accept], 0);
+        chain.apply_block(&accept_block, ts).expect("acceptance must apply");
+        assert!(!chain.utxo_set.contains_key(&op_b));
+
+        // Mine empty blocks up to the last block of the lock period: nothing is returned yet.
+        let last_lock = created_at + PENDING_WINDOW_BLOCKS + PENDING_LOCK_BLOCKS;
+        while chain.height < last_lock {
+            ts += TARGET_BLOCK_TIME_SECS;
+            let b = make_block(&chain, &miner.address(), ts, vec![], 0);
+            chain.apply_block(&b, ts).expect("empty block must apply");
+        }
+        let returned = sweep_outpoint(&op_a);
+        assert!(chain.utxo_set.contains_key(&op_a), "still pending during the lock period");
+        assert!(!chain.utxo_set.contains_key(&returned));
+
+        // Nobody can take it by transaction in the refund phase, not even the sender.
+        let lookup = |o: &OutPoint| chain.utxo_set.get(o).cloned();
+        let grab = build_payment(
+            &miner,
+            &[SpendInput { outpoint: op_a, amount_atomic: amount }],
+            vec![],
+            MIN_TX_FEE_ATOMIC,
+            &miner.address(),
+        )
+        .unwrap();
+        assert!(matches!(
+            grab.validate_against_utxos(last_lock + 1, lookup),
+            Err(TxValidationError::PendingLocked(_))
+        ));
+
+        // The next block returns the coins to the miner by itself.
+        ts += TARGET_BLOCK_TIME_SECS;
+        let sweep_block = make_block(&chain, &miner.address(), ts, vec![], 0);
+        chain.apply_block(&sweep_block, ts).expect("sweep block must apply");
+        assert!(!chain.utxo_set.contains_key(&op_a), "expired output must be gone");
+        let back = chain.utxo_set[&returned].clone();
+        assert_eq!(back.owner_address, miner.address());
+        assert_eq!(back.amount_atomic, amount);
+        assert_eq!(back.refund_address, None);
+        assert!(!back.is_coinbase);
+        assert_eq!(back.created_height, chain.height);
+        assert!(chain.pending_expiry.is_empty(), "nothing left to clean up");
+        assert_eq!(chain.total_utxo_value(), chain.total_minted_atomic, "no money created or lost");
+
+        // The returned coins are ordinary money: the miner can spend them in the next block.
+        ts += TARGET_BLOCK_TIME_SECS;
+        let spend_back = build_payment(
+            &miner,
+            &[SpendInput { outpoint: returned, amount_atomic: amount }],
+            vec![TxOutput::normal(&alice.address(), amount - MIN_TX_FEE_ATOMIC)],
+            MIN_TX_FEE_ATOMIC,
+            &miner.address(),
+        )
+        .unwrap();
+        let next = make_block(&chain, &miner.address(), ts, vec![spend_back], 0);
+        chain.apply_block(&next, ts).expect("returned coins must be spendable");
     }
 
     #[test]
