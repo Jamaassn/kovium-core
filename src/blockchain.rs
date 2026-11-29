@@ -379,6 +379,46 @@ impl BlockchainState {
         Ok(())
     }
 
+    /// Early check used when a transaction is submitted to the mempool: refuses it if it
+    /// would give some recipient more than `PENDING_MAX_PER_RECIPIENT` pending transfers per
+    /// 24 hours, counting the ones already in blocks and the ones already waiting in the
+    /// mempool. Without this check the transaction would be accepted, lock the sender's coins
+    /// and then never be mined.
+    pub fn check_pending_recipient_limit<'a, I>(
+        &self,
+        tx: &Transaction,
+        mempool_txs: I,
+    ) -> Result<(), BlockValidationError>
+    where
+        I: IntoIterator<Item = &'a Transaction>,
+    {
+        let mut added: BTreeMap<String, u32> = BTreeMap::new();
+        for out in &tx.outputs {
+            if out.is_pending() {
+                *added.entry(out.recipient_address.clone()).or_insert(0) += 1;
+            }
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        let mut waiting: BTreeMap<String, u32> = BTreeMap::new();
+        for other in mempool_txs {
+            for out in &other.outputs {
+                if out.is_pending() {
+                    *waiting.entry(out.recipient_address.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        for (addr, n) in &added {
+            let existing = self.pending_counts.get(addr).copied().unwrap_or(0);
+            let queued = waiting.get(addr).copied().unwrap_or(0);
+            if existing.saturating_add(queued).saturating_add(*n) > PENDING_MAX_PER_RECIPIENT {
+                return Err(BlockValidationError::TooManyPendingForRecipient(addr.clone()));
+            }
+        }
+        Ok(())
+    }
+
     /// Records the recipients of the pending outputs created at `height` and forgets the ones
     /// that are older than the claim window plus the lock period.
     fn record_pending_outputs(&mut self, height: u64, recipients: Vec<String>) {
@@ -888,6 +928,32 @@ mod tests {
             sender_pubkey: Vec::new(),
             signature: Vec::new(),
         }
+    }
+
+    #[test]
+    fn test_mempool_check_counts_waiting_pending_transfers() {
+        let kp = QuantumKeypair::generate();
+        let (chain, _genesis) =
+            BlockchainState::new_genesis(&kp.address(), START_TS, DEFAULT_INITIAL_TARGET_BITS)
+                .unwrap();
+        let victim = QuantumKeypair::generate();
+        let sender = kp.address();
+        let make = |n: usize| {
+            dummy_tx(
+                1,
+                (0..n)
+                    .map(|_| TxOutput::pending(&victim.address(), KOV, &sender))
+                    .collect(),
+            )
+        };
+        let waiting = vec![make(3)];
+        assert!(chain.check_pending_recipient_limit(&make(2), waiting.iter()).is_ok());
+        assert!(matches!(
+            chain.check_pending_recipient_limit(&make(3), waiting.iter()),
+            Err(BlockValidationError::TooManyPendingForRecipient(_))
+        ));
+        let normal = dummy_tx(1, vec![TxOutput::normal(&victim.address(), KOV)]);
+        assert!(chain.check_pending_recipient_limit(&normal, waiting.iter()).is_ok());
     }
 
     #[test]

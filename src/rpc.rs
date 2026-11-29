@@ -3,7 +3,7 @@ use crate::blockchain::{
     BlockHeader, BlockchainState, BLOCK_VERSION_V1,
 };
 use crate::config::MAX_SUPPLY_ATOMIC;
-use crate::crypto::{validate_address, QuantumKeypair};
+use crate::crypto::{derive_address, validate_address, QuantumKeypair, ADDRESS_FLAG_ACCEPTS_PENDING};
 use crate::storage::{validate_canonical_hash, NodeStorage};
 use crate::transaction::{
     pending_phase, CoinbaseTransaction, OutPoint, PendingPhase, Transaction, UtxoEntry,
@@ -816,6 +816,17 @@ fn dispatch_json_rpc(body: &[u8], context: &Arc<Mutex<RpcNodeContext>>) -> JsonR
                 );
             }
 
+            if let Err(e) = state
+                .chain
+                .check_pending_recipient_limit(&tx, state.mempool.values())
+            {
+                return JsonRpcResponse::error(
+                    req.id,
+                    -32000,
+                    format!("Transaction rejected: {}", e),
+                );
+            }
+
             state.mempool.insert(txid, tx);
             JsonRpcResponse::success(req.id, json!(hex::encode(txid)))
         }
@@ -1002,6 +1013,45 @@ fn dispatch_json_rpc(body: &[u8], context: &Arc<Mutex<RpcNodeContext>>) -> JsonR
                     "hash": block_hash_hex,
                 }),
             )
+        }
+
+        // Who paid us? Looks a transaction up inside one block and returns the address of the
+        // key that signed it. The wallet uses this to show the sender in its history.
+        "gettxsender" => {
+            let (Some(height), Some(txid_hex)) = (
+                req.params.get(0).and_then(|v| v.as_u64()),
+                req.params.get(1).and_then(|v| v.as_str()),
+            ) else {
+                return JsonRpcResponse::error(
+                    req.id,
+                    -32602,
+                    "Invalid params: expected [height, txid]",
+                );
+            };
+
+            let Some(store) = state.storage.as_ref() else {
+                return JsonRpcResponse::error(
+                    req.id,
+                    -32000,
+                    "Historical block storage is not enabled on this node",
+                );
+            };
+
+            let block = match store.load_block_by_height(height) {
+                Ok(b) => b,
+                Err(e) => return JsonRpcResponse::error(req.id, -32000, e.to_string()),
+            };
+            for tx in &block.transactions {
+                if hex::encode(tx.txid()) == txid_hex {
+                    return JsonRpcResponse::success(
+                        req.id,
+                        json!({
+                            "sender": derive_address(&tx.sender_pubkey, ADDRESS_FLAG_ACCEPTS_PENDING),
+                        }),
+                    );
+                }
+            }
+            JsonRpcResponse::error(req.id, -32000, "Transaction not found in that block")
         }
 
         "getblockbyheight" => {

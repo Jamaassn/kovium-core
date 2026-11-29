@@ -794,6 +794,10 @@ fn try_insert_mempool_tx(
     let next_height = state.chain.height.saturating_add(1);
     tx.validate_against_utxos(next_height, |op| state.chain.utxo_set.get(op).cloned())
         .map_err(|e| e.to_string())?;
+    state
+        .chain
+        .check_pending_recipient_limit(&tx, state.mempool.values())
+        .map_err(|e| e.to_string())?;
 
     state.mempool.insert(txid, tx);
     Ok(true)
