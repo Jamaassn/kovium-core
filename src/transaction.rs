@@ -57,6 +57,11 @@ pub const EXPECTED_ADDRESS_LEN: usize = ADDRESS_PREFIX.len() + ADDRESS_HEX_LEN;
 const DOMAIN_TX_DIGEST_V2: &[u8] = b"KOVIUM_MAINNET_TX_CANONICAL_DIGEST_V2";
 const DOMAIN_TXID_V2: &[u8] = b"KOVIUM_MAINNET_TXID_V2";
 const DOMAIN_COINBASE_V2: &[u8] = b"KOVIUM_MAINNET_COINBASE_V2";
+const DOMAIN_COINBASE_MEMO_V1: &[u8] = b"KOVIUM_MAINNET_COINBASE_MEMO_V1";
+
+/// Longest free text (in bytes) a miner may put in a coinbase transaction. In the genesis block
+/// it carries the launch headline.
+pub const MAX_COINBASE_MEMO_BYTES: usize = 100;
 
 /// Serializes byte vectors as hex text, which is about half the size of a JSON number list.
 mod hex_bytes {
@@ -108,6 +113,7 @@ pub enum TxValidationError {
     CoinbaseHeightMismatch { expected: u64, actual: u64 },
     CoinbaseInvalidRecipient,
     CoinbaseExceedsSupplyCap,
+    CoinbaseMemoInvalid,
 }
 
 impl fmt::Display for TxValidationError {
@@ -205,6 +211,13 @@ impl fmt::Display for TxValidationError {
             }
             Self::CoinbaseExceedsSupplyCap => {
                 write!(f, "coinbase reward exceeds scheduled subsidy + fees or the 24M supply cap")
+            }
+            Self::CoinbaseMemoInvalid => {
+                write!(
+                    f,
+                    "coinbase memo is longer than {} bytes or contains control characters",
+                    MAX_COINBASE_MEMO_BYTES
+                )
             }
         }
     }
@@ -586,6 +599,10 @@ pub struct CoinbaseTransaction {
     pub block_height: u64,
     pub miner_address: String,
     pub reward_atomic: u64,
+    /// Free text chosen by the miner (a tag, or the headline in the genesis block).
+    /// Empty by default. Old data without this field still loads.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memo: String,
 }
 
 impl CoinbaseTransaction {
@@ -601,7 +618,29 @@ impl CoinbaseTransaction {
             block_height,
             miner_address,
             reward_atomic,
+            memo: String::new(),
         })
+    }
+
+    /// Like `create`, with a free text memo (at most `MAX_COINBASE_MEMO_BYTES` bytes, no control
+    /// characters). Returns `None` if anything is invalid.
+    pub fn create_with_memo(
+        block_height: u64,
+        miner_address: String,
+        reward_atomic: u64,
+        memo: &str,
+    ) -> Option<Self> {
+        let mut cb = Self::create(block_height, miner_address, reward_atomic)?;
+        cb.memo = memo.to_string();
+        if !cb.memo_is_valid() {
+            return None;
+        }
+        Some(cb)
+    }
+
+    /// True if the memo is short enough and holds only printable characters.
+    pub fn memo_is_valid(&self) -> bool {
+        self.memo.len() <= MAX_COINBASE_MEMO_BYTES && !self.memo.chars().any(|c| c.is_control())
     }
 
     /// Computes the 32-byte coinbase transaction ID binding height, miner and reward.
@@ -612,6 +651,13 @@ impl CoinbaseTransaction {
         hasher.update((self.miner_address.len() as u64).to_le_bytes());
         hasher.update(self.miner_address.as_bytes());
         hasher.update(self.reward_atomic.to_le_bytes());
+        // An empty memo adds nothing, so every coinbase created before the memo existed keeps
+        // exactly the same id.
+        if !self.memo.is_empty() {
+            hasher.update(DOMAIN_COINBASE_MEMO_V1);
+            hasher.update((self.memo.len() as u64).to_le_bytes());
+            hasher.update(self.memo.as_bytes());
+        }
         hasher.finalize().into()
     }
 
@@ -639,6 +685,9 @@ impl CoinbaseTransaction {
             || !validate_address(&self.miner_address)
         {
             return Err(TxValidationError::CoinbaseInvalidRecipient);
+        }
+        if !self.memo_is_valid() {
+            return Err(TxValidationError::CoinbaseMemoInvalid);
         }
 
         let max_allowed_reward = scheduled_subsidy_atomic
@@ -1284,5 +1333,46 @@ mod tests {
 
         assert!(CoinbaseTransaction::create(1, "kov1bad".to_string(), 1).is_none());
         assert!(CoinbaseTransaction::create(1, miner.address(), MAX_SUPPLY_U64 + 1).is_none());
+    }
+
+    #[test]
+    fn test_coinbase_memo_rules_and_backward_compatibility() {
+        let miner = QuantumKeypair::generate();
+        let addr = miner.address();
+
+        // No memo: same id as before the memo field existed, and the field is not even written.
+        let plain = CoinbaseTransaction::create(7, addr.clone(), 5).unwrap();
+        let empty = CoinbaseTransaction::create_with_memo(7, addr.clone(), 5, "").unwrap();
+        assert_eq!(plain.txid(), empty.txid());
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("memo"));
+        let old_style: CoinbaseTransaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(old_style, plain);
+
+        // A memo changes the id and survives a round trip.
+        let tagged =
+            CoinbaseTransaction::create_with_memo(7, addr.clone(), 5, "headline of the day").unwrap();
+        assert_ne!(tagged.txid(), plain.txid());
+        let back: CoinbaseTransaction =
+            serde_json::from_str(&serde_json::to_string(&tagged).unwrap()).unwrap();
+        assert_eq!(back, tagged);
+        assert_eq!(back.txid(), tagged.txid());
+
+        // Text in any language is fine, up to the byte limit.
+        assert!(CoinbaseTransaction::create_with_memo(7, addr.clone(), 5, "كوفيوم").is_some());
+        let longest = "a".repeat(MAX_COINBASE_MEMO_BYTES);
+        assert!(CoinbaseTransaction::create_with_memo(7, addr.clone(), 5, &longest).is_some());
+        let too_long = "a".repeat(MAX_COINBASE_MEMO_BYTES + 1);
+        assert!(CoinbaseTransaction::create_with_memo(7, addr.clone(), 5, &too_long).is_none());
+        assert!(CoinbaseTransaction::create_with_memo(7, addr.clone(), 5, "bad\nline").is_none());
+
+        // A block that arrives with a bad memo is rejected by the consensus check.
+        let mut bad = tagged.clone();
+        bad.memo = too_long;
+        assert!(matches!(
+            bad.validate(7, 5, 0, 0),
+            Err(TxValidationError::CoinbaseMemoInvalid)
+        ));
+        assert!(tagged.validate(7, 5, 0, 0).is_ok());
     }
 }

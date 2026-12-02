@@ -257,6 +257,21 @@ impl BlockchainState {
         genesis_timestamp: u64,
         initial_target_bits: u32,
     ) -> Option<(Self, Block)> {
+        Self::new_genesis_with_memo(
+            genesis_miner_address,
+            genesis_timestamp,
+            initial_target_bits,
+            "",
+        )
+    }
+
+    /// Like `new_genesis`, with a headline written into the genesis coinbase.
+    pub fn new_genesis_with_memo(
+        genesis_miner_address: &str,
+        genesis_timestamp: u64,
+        initial_target_bits: u32,
+        headline: &str,
+    ) -> Option<(Self, Block)> {
         if genesis_miner_address.len() != EXPECTED_ADDRESS_LEN
             || !validate_address(genesis_miner_address)
             || compact_to_target(initial_target_bits).is_none()
@@ -265,10 +280,11 @@ impl BlockchainState {
         }
 
         let genesis_subsidy = scheduled_block_subsidy(0, 0);
-        let coinbase = CoinbaseTransaction::create(
+        let coinbase = CoinbaseTransaction::create_with_memo(
             0,
             genesis_miner_address.to_string(),
             genesis_subsidy,
+            headline,
         )?;
         let cb_txid = coinbase.txid();
         let merkle_root = merkle_root_from_txids(&[cb_txid]);
@@ -308,6 +324,7 @@ impl BlockchainState {
             || !validate_address(miner_address)
             || compact_to_target(genesis.header.target_bits).is_none()
             || genesis.coinbase.reward_atomic != scheduled_block_subsidy(0, 0)
+            || !genesis.coinbase.memo_is_valid()
             || genesis.compute_merkle_root() != genesis.header.merkle_root
         {
             return None;
@@ -888,8 +905,14 @@ pub fn embedded_genesis_block() -> Result<Block, String> {
 }
 
 /// Creates a brand new genesis block for a new network. Used only once, by `--make-genesis`.
-pub fn generate_genesis_block(miner_address: &str, timestamp: u64) -> Option<Block> {
-    BlockchainState::new_genesis(miner_address, timestamp, LAUNCH_INITIAL_TARGET_BITS).map(|(_, b)| b)
+pub fn generate_genesis_block(miner_address: &str, timestamp: u64, headline: &str) -> Option<Block> {
+    BlockchainState::new_genesis_with_memo(
+        miner_address,
+        timestamp,
+        LAUNCH_INITIAL_TARGET_BITS,
+        headline,
+    )
+    .map(|(_, b)| b)
 }
 
 #[cfg(test)]
@@ -1551,7 +1574,7 @@ mod tests {
     #[test]
     fn test_genesis_json_roundtrip_gives_identical_fingerprint() {
         let kp = QuantumKeypair::generate();
-        let block = generate_genesis_block(&kp.address(), 1_800_000_000).unwrap();
+        let block = generate_genesis_block(&kp.address(), 1_800_000_000, "Test headline").unwrap();
 
         let json = serde_json::to_string(&block).unwrap();
         let parsed: Block = serde_json::from_str(&json).unwrap();
@@ -1872,5 +1895,47 @@ mod tests {
         // Blocks that come far too fast make it harder, never easier.
         let harder = compute_next_asert_target_bits(LAUNCH_INITIAL_TARGET_BITS, 0, ts, 500, ts + 10);
         assert!(compact_to_target(harder).unwrap() < launch);
+    }
+
+    #[test]
+    fn test_genesis_block_can_carry_a_headline() {
+        let kp = QuantumKeypair::generate();
+        let addr = kp.address();
+        let headline = "Example Times 01/Jan/2027 headline goes here";
+
+        let (plain_state, plain) =
+            BlockchainState::new_genesis(&addr, START_TS, DEFAULT_INITIAL_TARGET_BITS).unwrap();
+        let (state, with_headline) = BlockchainState::new_genesis_with_memo(
+            &addr,
+            START_TS,
+            DEFAULT_INITIAL_TARGET_BITS,
+            headline,
+        )
+        .unwrap();
+
+        // The headline is written in the block and is part of its fingerprint.
+        assert!(serde_json::to_string(&with_headline).unwrap().contains(headline));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("memo"));
+        assert_ne!(state.tip_hash, plain_state.tip_hash);
+
+        // Both load back exactly as stored.
+        let restored = BlockchainState::from_genesis_block(&with_headline).unwrap();
+        assert_eq!(restored.tip_hash, state.tip_hash);
+        let json = serde_json::to_string(&with_headline).unwrap();
+        let reread: Block = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            BlockchainState::from_genesis_block(&reread).unwrap().tip_hash,
+            state.tip_hash
+        );
+
+        // Too long a headline is refused.
+        let long = "x".repeat(crate::transaction::MAX_COINBASE_MEMO_BYTES + 1);
+        assert!(BlockchainState::new_genesis_with_memo(
+            &addr,
+            START_TS,
+            DEFAULT_INITIAL_TARGET_BITS,
+            &long
+        )
+        .is_none());
     }
 }

@@ -45,6 +45,10 @@ cargo run --release -- --make-genesis
 ```
 Commit the generated `src/genesis.json`. Every node must use the same file.
 
+To write a headline (for example a newspaper line of the launch day) inside the genesis block,
+like Bitcoin did, set it before the command (at most 100 bytes, no line breaks):
+`KOVIUM_GENESIS_HEADLINE="your text" cargo run --release -- --make-genesis`
+
 ## Wallet commands
 ```
 --wallet-new  --wallet-address  --wallet-address-direct  --balance

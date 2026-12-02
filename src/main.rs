@@ -364,8 +364,12 @@ fn run_make_genesis() -> i32 {
                 .map(|d| d.as_secs())
                 .unwrap_or(0)
         });
-    let Some(block) = crate::blockchain::generate_genesis_block(&address, timestamp) else {
-        eprintln!("ERROR: cannot create the genesis block (is the address valid?)");
+    // Optional headline written inside the genesis block (like the newspaper line in Bitcoin's).
+    //   KOVIUM_GENESIS_HEADLINE="text"   (at most 100 bytes, no control characters)
+    let headline = env::var("KOVIUM_GENESIS_HEADLINE").unwrap_or_default();
+    let Some(block) = crate::blockchain::generate_genesis_block(&address, timestamp, &headline)
+    else {
+        eprintln!("ERROR: cannot create the genesis block (is the address valid? is the headline longer than 100 bytes?)");
         return 1;
     };
     let json = match serde_json::to_string(&block) {
