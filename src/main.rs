@@ -168,6 +168,30 @@ fn run_live_mainnet_node() {
             };
 
             let mut h: u64 = 1;
+
+            // Fast start: use the latest saved snapshot of the state, then replay only the blocks
+            // after it. The snapshot is used only if it matches the stored chain exactly; in any
+            // doubt the node replays everything from the genesis block, as before.
+            // KOVIUM_FULL_REPLAY=1 forces the full replay.
+            let force_full = env::var("KOVIUM_FULL_REPLAY").map(|v| v == "1").unwrap_or(false);
+            if !force_full {
+                if let Ok((snap_h, snap_hash, snap_state)) = store.load_latest_state() {
+                    let within_chain = store.tip_height().map_or(false, |t| snap_h <= t);
+                    let block_matches = match store.load_block_by_height(snap_h) {
+                        Ok(b) => hex::encode(b.header.hash()) == snap_hash,
+                        Err(_) => false,
+                    };
+                    let state_matches = snap_state.height == snap_h
+                        && hex::encode(snap_state.tip_hash) == snap_hash
+                        && snap_state.genesis_hash == recovered.genesis_hash;
+                    if snap_h >= 1 && within_chain && block_matches && state_matches {
+                        println!("Fast start       : state restored from snapshot at #{}", snap_h);
+                        recovered = snap_state;
+                        h = snap_h.saturating_add(1);
+                    }
+                }
+            }
+
             while let Ok(blk) = store.load_block_by_height(h) {
                 if let Err(e) = recovered.apply_block(&blk, blk.header.timestamp) {
                     eprintln!("CRITICAL: Failed to replay stored block #{}: {}", h, e);

@@ -1275,6 +1275,16 @@ mod tests {
         assert!(chain.utxo_set.contains_key(&op_a), "still pending during the lock period");
         assert!(!chain.utxo_set.contains_key(&returned));
 
+        // A state saved to disk and loaded again (what a snapshot does) must be identical, and
+        // the rest of this test then runs on the loaded copy.
+        let saved = serde_json::to_vec(&chain).unwrap();
+        let mut chain: BlockchainState = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&chain).unwrap(),
+            saved,
+            "a snapshot must round-trip exactly"
+        );
+
         // Nobody can take it by transaction in the refund phase, not even the sender.
         let lookup = |o: &OutPoint| chain.utxo_set.get(o).cloned();
         let grab = build_payment(

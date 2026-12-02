@@ -16,6 +16,14 @@ const DOMAIN_STORAGE_BLOCK_V1: &[u8] = b"KOVIUM_STORAGE_BLOCK_V1";
 const DOMAIN_STORAGE_STATE_V1: &[u8] = b"KOVIUM_STORAGE_STATE_V1";
 const DOMAIN_STORAGE_INDEX_V1: &[u8] = b"KOVIUM_STORAGE_INDEX_V1";
 
+/// A full copy of the chain state is written only every this many blocks. The small tip marker
+/// (height + hash) is written after every block. The node rebuilds its state by replaying the
+/// blocks at start-up, so the snapshot is only a convenience.
+pub const STATE_SNAPSHOT_INTERVAL: u64 = 500;
+
+/// One record of the append-only hash index: 32 bytes hash + 8 bytes height + 8 bytes check.
+const INDEX_RECORD_LEN: usize = 48;
+
 /// Maximum allowed size for a single serialized storage record (16 MiB) to prevent memory DoS.
 pub const MAX_STORAGE_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -98,12 +106,6 @@ struct StateEnvelope {
     checksum: [u8; 32],
 }
 
-#[derive(Serialize, Deserialize)]
-struct HashIndexEnvelope {
-    entry_count: u64,
-    checksum: [u8; 32],
-}
-
 fn encode_frame(header: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(STORAGE_MAGIC.len() + 4 + header.len() + payload.len());
     out.extend_from_slice(&STORAGE_MAGIC);
@@ -177,13 +179,32 @@ fn compute_state_checksum(tip_height: u64, tip_hash: &str, state_json: &[u8]) ->
     hasher.finalize().into()
 }
 
-fn compute_index_checksum(entry_count: u64, index_json: &[u8]) -> [u8; 32] {
+fn compute_index_record_check(hash: &[u8], height: u64) -> [u8; 8] {
     let mut hasher = Sha3_256::new();
     hasher.update(DOMAIN_STORAGE_INDEX_V1);
-    hasher.update(entry_count.to_be_bytes());
-    hasher.update((index_json.len() as u64).to_be_bytes());
-    hasher.update(index_json);
-    hasher.finalize().into()
+    hasher.update(hash);
+    hasher.update(height.to_be_bytes());
+    let full: [u8; 32] = hasher.finalize().into();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&full[..8]);
+    out
+}
+
+fn encode_index_record(
+    block_hash: &str,
+    height: u64,
+) -> Result<[u8; INDEX_RECORD_LEN], StorageError> {
+    validate_canonical_hash(block_hash)?;
+    let raw = hex::decode(block_hash)
+        .map_err(|_| StorageError::InvalidBlockHash("not valid hex".to_string()))?;
+    if raw.len() != 32 {
+        return Err(StorageError::InvalidBlockHash("wrong length".to_string()));
+    }
+    let mut rec = [0u8; INDEX_RECORD_LEN];
+    rec[..32].copy_from_slice(&raw);
+    rec[32..40].copy_from_slice(&height.to_be_bytes());
+    rec[40..48].copy_from_slice(&compute_index_record_check(&raw, height));
+    Ok(rec)
 }
 
 /// Flushes directory metadata entries to stable storage on Unix/POSIX systems.
@@ -653,6 +674,7 @@ pub struct NodeStorage<B, S> {
     blocks_dir: PathBuf,
     index_file: PathBuf,
     state_file: PathBuf,
+    tip_file: PathBuf,
     hash_to_height: BTreeMap<String, u64>,
     tip_height: Option<u64>,
     tip_hash: Option<String>,
@@ -708,17 +730,20 @@ where
         cleanup_stale_temp_files(&index_dir)?;
         cleanup_stale_temp_files(&state_dir)?;
 
-        let index_file = index_dir.join("hash_index.dat");
+        let index_file = index_dir.join("hash_index.log");
         let state_file = state_dir.join("chain_state.dat");
+        let tip_file = state_dir.join("tip.dat");
 
-        let mut hash_to_height = if index_file.exists() {
-            Self::read_hash_index(&index_file)?
-        } else {
-            BTreeMap::new()
-        };
+        let mut index_entries: Vec<(String, u64)> = Vec::new();
+        let mut index_dirty = false;
+        if index_file.exists() {
+            let (entries, had_partial_tail) = Self::read_index_log(&index_file)?;
+            index_entries = entries;
+            index_dirty = had_partial_tail;
+        }
 
-        let (tip_height, tip_hash) = if state_file.exists() {
-            let (env, _payload) = Self::read_state_envelope(&state_file)?;
+        let (tip_height, tip_hash) = if tip_file.exists() {
+            let (env, _payload) = Self::read_state_envelope(&tip_file)?;
             (Some(env.tip_height), Some(env.tip_hash))
         } else {
             (None, None)
@@ -726,20 +751,32 @@ where
 
         cleanup_uncommitted_blocks(&blocks_dir, tip_height)?;
 
-        match (tip_height, tip_hash.as_deref()) {
-            (None, _) => {
-                if !hash_to_height.is_empty() {
-                    hash_to_height.clear();
-                    Self::write_hash_index(&index_file, &hash_to_height)?;
+        match tip_height {
+            None => {
+                if !index_entries.is_empty() {
+                    index_entries.clear();
+                    index_dirty = true;
                 }
             }
-            (Some(max_h), Some(expected_tip_hash)) => {
-                let before_len = hash_to_height.len();
-                hash_to_height.retain(|_, &mut h| h <= max_h);
-                if hash_to_height.len() != before_len {
-                    Self::write_hash_index(&index_file, &hash_to_height)?;
+            Some(max_h) => {
+                let before_len = index_entries.len();
+                index_entries.retain(|(_, h)| *h <= max_h);
+                if index_entries.len() != before_len {
+                    index_dirty = true;
                 }
+            }
+        }
+        if index_dirty && index_file.exists() {
+            Self::truncate_index_log(&index_file, index_entries.len())?;
+        }
+        let mut hash_to_height: BTreeMap<String, u64> = BTreeMap::new();
+        for (hash, h) in index_entries {
+            hash_to_height.insert(hash, h);
+        }
 
+        match (tip_height, tip_hash.as_deref()) {
+            (None, _) => {}
+            (Some(max_h), Some(expected_tip_hash)) => {
                 let expected_count =
                     max_h.checked_add(1).ok_or(StorageError::ChecksumMismatch)? as usize;
                 if hash_to_height.len() != expected_count {
@@ -788,6 +825,7 @@ where
             blocks_dir,
             index_file,
             state_file,
+            tip_file,
             hash_to_height,
             tip_height,
             tip_hash,
@@ -854,24 +892,35 @@ where
         let encoded_block = encode_frame(&block_header, &payload_json);
         atomic_write_bytes(&self.block_file_path(height), &encoded_block)?;
 
-        let mut next_index = self.hash_to_height.clone();
-        next_index.insert(block_hash.to_string(), height);
-        Self::write_hash_index(&self.index_file, &next_index)?;
+        // 1) the new block, 2) one small record appended to the hash index,
+        // 3) a full state snapshot only now and then, 4) the tip marker (the commit point).
+        Self::append_index_record(&self.index_file, block_hash, height)?;
 
-        let state_json = serde_json::to_vec(state)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-        let state_checksum = compute_state_checksum(height, block_hash, &state_json);
-        let state_env = StateEnvelope {
+        if height % STATE_SNAPSHOT_INTERVAL == 0 {
+            let state_json = serde_json::to_vec(state)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            let state_checksum = compute_state_checksum(height, block_hash, &state_json);
+            let state_env = StateEnvelope {
+                tip_height: height,
+                tip_hash: block_hash.to_string(),
+                checksum: state_checksum,
+            };
+            let state_header = serde_json::to_vec(&state_env)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            let encoded_state = encode_frame(&state_header, &state_json);
+            atomic_write_bytes(&self.state_file, &encoded_state)?;
+        }
+
+        let tip_env = StateEnvelope {
             tip_height: height,
             tip_hash: block_hash.to_string(),
-            checksum: state_checksum,
+            checksum: compute_state_checksum(height, block_hash, &[]),
         };
-        let state_header = serde_json::to_vec(&state_env)
+        let tip_header = serde_json::to_vec(&tip_env)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-        let encoded_state = encode_frame(&state_header, &state_json);
-        atomic_write_bytes(&self.state_file, &encoded_state)?;
+        atomic_write_bytes(&self.tip_file, &encode_frame(&tip_header, &[]))?;
 
-        self.hash_to_height = next_index;
+        self.hash_to_height.insert(block_hash.to_string(), height);
         self.tip_height = Some(height);
         self.tip_hash = Some(block_hash.to_string());
         Ok(())
@@ -931,45 +980,60 @@ where
         Ok((env, payload.to_vec()))
     }
 
-    fn write_hash_index(
-        index_file: &Path,
-        index: &BTreeMap<String, u64>,
-    ) -> Result<(), StorageError> {
-        let index_json = serde_json::to_vec(index)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-        let entry_count = index.len() as u64;
-        let checksum = compute_index_checksum(entry_count, &index_json);
-        let env = HashIndexEnvelope {
-            entry_count,
-            checksum,
-        };
-        let header = serde_json::to_vec(&env)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-        let encoded = encode_frame(&header, &index_json);
-        atomic_write_bytes(index_file, &encoded)
+    /// Reads the append-only hash index. Returns the records and whether the file ended with a
+    /// half-written record (a crash while appending); that tail is dropped by the caller.
+    fn read_index_log(index_file: &Path) -> Result<(Vec<(String, u64)>, bool), StorageError> {
+        let raw = fs::read(index_file).map_err(|e| StorageError::IoError(e.to_string()))?;
+        let had_partial_tail = raw.len() % INDEX_RECORD_LEN != 0;
+        let mut out = Vec::with_capacity(raw.len() / INDEX_RECORD_LEN);
+        for rec in raw.chunks_exact(INDEX_RECORD_LEN) {
+            let hash = &rec[..32];
+            let mut h_bytes = [0u8; 8];
+            h_bytes.copy_from_slice(&rec[32..40]);
+            let height = u64::from_be_bytes(h_bytes);
+            if rec[40..48] != compute_index_record_check(hash, height) {
+                return Err(StorageError::ChecksumMismatch);
+            }
+            out.push((hex::encode(hash), height));
+        }
+        Ok((out, had_partial_tail))
     }
 
-    fn read_hash_index(index_file: &Path) -> Result<BTreeMap<String, u64>, StorageError> {
-        let raw = read_bounded_file(index_file)?;
-        let (header, index_json) = decode_frame(&raw)?;
-        let env: HashIndexEnvelope = serde_json::from_slice(header)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+    /// Cuts the index file down to its first `keep` records (drops a half-written tail and any
+    /// record of a block that was never committed). It never rewrites the whole file.
+    fn truncate_index_log(index_file: &Path, keep: usize) -> Result<(), StorageError> {
+        let f = OpenOptions::new()
+            .write(true)
+            .open(index_file)
+            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        f.set_len((keep as u64) * (INDEX_RECORD_LEN as u64))
+            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        f.sync_all()
+            .map_err(|e| StorageError::IoError(e.to_string()))
+    }
 
-        let expected_checksum = compute_index_checksum(env.entry_count, index_json);
-        if env.checksum != expected_checksum {
-            return Err(StorageError::ChecksumMismatch);
+    fn append_index_record(
+        index_file: &Path,
+        block_hash: &str,
+        height: u64,
+    ) -> Result<(), StorageError> {
+        let rec = encode_index_record(block_hash, height)?;
+        let existed = index_file.exists();
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(index_file)
+            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        f.write_all(&rec)
+            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        f.sync_all()
+            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        if !existed {
+            if let Some(parent) = index_file.parent() {
+                sync_directory(parent)?;
+            }
         }
-
-        let map: BTreeMap<String, u64> = serde_json::from_slice(index_json)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-
-        if (map.len() as u64) != env.entry_count {
-            return Err(StorageError::ChecksumMismatch);
-        }
-        for hash in map.keys() {
-            validate_canonical_hash(hash)?;
-        }
-        Ok(map)
+        Ok(())
     }
 
     fn read_state_envelope(state_file: &Path) -> Result<(StateEnvelope, Vec<u8>), StorageError> {
@@ -1149,10 +1213,12 @@ mod tests {
         assert_eq!(db_restarted.load_block_by_height(0).unwrap(), b0);
         assert_eq!(db_restarted.load_block_by_hash(&h1).unwrap(), b1);
 
+        // A full snapshot is written only every STATE_SNAPSHOT_INTERVAL blocks, so after
+        // blocks 0 and 1 the latest snapshot is still the one of block 0.
         let (tip_h, tip_hash, loaded_state) = db_restarted.load_latest_state().unwrap();
-        assert_eq!(tip_h, 1);
-        assert_eq!(tip_hash, h1);
-        assert_eq!(loaded_state, s1);
+        assert_eq!(tip_h, 0);
+        assert_eq!(tip_hash, h0);
+        assert_eq!(loaded_state, s0);
     }
 
     #[test]
@@ -1269,22 +1335,18 @@ mod tests {
         let (saved_index0, saved_state0) = {
             let mut db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
             db.commit_block_and_state(0, &h0, &b0, &s0).unwrap();
-            let idx0 = fs::read(guard.path().join("index").join("hash_index.dat")).unwrap();
-            let st0 = fs::read(guard.path().join("state").join("chain_state.dat")).unwrap();
+            let idx0 = fs::read(guard.path().join("index").join("hash_index.log")).unwrap();
+            let st0 = fs::read(guard.path().join("state").join("tip.dat")).unwrap();
             db.commit_block_and_state(1, &h1, &b1, &s1).unwrap();
             (idx0, st0)
         };
 
         fs::write(
-            guard.path().join("index").join("hash_index.dat"),
+            guard.path().join("index").join("hash_index.log"),
             &saved_index0,
         )
         .unwrap();
-        fs::write(
-            guard.path().join("state").join("chain_state.dat"),
-            &saved_state0,
-        )
-        .unwrap();
+        fs::write(guard.path().join("state").join("tip.dat"), &saved_state0).unwrap();
 
         {
             let db_stage1 = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
@@ -1301,11 +1363,7 @@ mod tests {
             let mut db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
             db.commit_block_and_state(1, &h1, &b1, &s1).unwrap();
         }
-        fs::write(
-            guard.path().join("state").join("chain_state.dat"),
-            &saved_state0,
-        )
-        .unwrap();
+        fs::write(guard.path().join("state").join("tip.dat"), &saved_state0).unwrap();
 
         let mut db_stage2 = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
         assert_eq!(db_stage2.tip_height(), Some(0));
@@ -1402,7 +1460,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            guard.path().join("state").join("chain_state.dat.tmp"),
+            guard.path().join("state").join("tip.dat.tmp"),
             b"partial_state_crash",
         )
         .unwrap();
@@ -1437,7 +1495,12 @@ mod tests {
         let file = guard.path().join("blocks").join("height_000000000000.dat");
         let on_disk = fs::metadata(&file).unwrap().len() as usize;
         // payload + magic + length + small header, far below the old 3.5x blow-up
-        assert!(on_disk < payload_len + 250, "on disk {} payload {}", on_disk, payload_len);
+        assert!(
+            on_disk < payload_len + 250,
+            "on disk {} payload {}",
+            on_disk,
+            payload_len
+        );
         assert_eq!(db.load_block_by_height(0).unwrap(), b0);
     }
 
@@ -1485,5 +1548,89 @@ mod tests {
                 got: 0
             })
         ));
+    }
+
+    #[test]
+    fn test_hash_index_is_append_only_and_survives_restart() {
+        let guard = TempDirGuard::new("kovium_test_index_log").expect("temp dir creation failed");
+        let st = MockChainState {
+            total_minted: 1,
+            utxo_count: 1,
+        };
+        {
+            let mut db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
+            for i in 0..6u8 {
+                let blk = MockBlock {
+                    height: i as u64,
+                    nonce: i as u64,
+                    tx_count: 1,
+                };
+                db.commit_block_and_state(i as u64, &sample_hash(0x40 + i), &blk, &st)
+                    .unwrap();
+            }
+        }
+        let log_len = fs::metadata(guard.path().join("index").join("hash_index.log"))
+            .unwrap()
+            .len();
+        assert_eq!(log_len, 6 * 48);
+
+        let db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
+        assert_eq!(db.block_count(), 6);
+        assert_eq!(db.tip_height(), Some(5));
+        assert_eq!(db.load_block_by_hash(&sample_hash(0x43)).unwrap().height, 3);
+    }
+
+    #[test]
+    fn test_half_written_index_record_after_crash_is_dropped() {
+        let guard = TempDirGuard::new("kovium_test_index_tail").expect("temp dir creation failed");
+        let st = MockChainState {
+            total_minted: 1,
+            utxo_count: 1,
+        };
+        {
+            let mut db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
+            let b0 = MockBlock {
+                height: 0,
+                nonce: 1,
+                tx_count: 1,
+            };
+            db.commit_block_and_state(0, &sample_hash(0x51), &b0, &st)
+                .unwrap();
+        }
+        let log = guard.path().join("index").join("hash_index.log");
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&[7u8; 20]).unwrap();
+        drop(f);
+
+        let db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
+        assert_eq!(db.block_count(), 1);
+        assert_eq!(fs::metadata(&log).unwrap().len(), 48);
+    }
+
+    #[test]
+    fn test_tampered_index_record_is_detected() {
+        let guard = TempDirGuard::new("kovium_test_index_bad").expect("temp dir creation failed");
+        let st = MockChainState {
+            total_minted: 1,
+            utxo_count: 1,
+        };
+        {
+            let mut db = NodeStorage::<MockBlock, MockChainState>::open(guard.path()).unwrap();
+            let b0 = MockBlock {
+                height: 0,
+                nonce: 1,
+                tx_count: 1,
+            };
+            db.commit_block_and_state(0, &sample_hash(0x61), &b0, &st)
+                .unwrap();
+        }
+        let log = guard.path().join("index").join("hash_index.log");
+        let mut bytes = fs::read(&log).unwrap();
+        bytes[5] ^= 0xff;
+        fs::write(&log, &bytes).unwrap();
+        let err = NodeStorage::<MockBlock, MockChainState>::open(guard.path())
+            .err()
+            .unwrap();
+        assert!(matches!(err, StorageError::ChecksumMismatch));
     }
 }
