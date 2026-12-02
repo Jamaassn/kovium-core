@@ -37,6 +37,13 @@ const _: () = assert!(PENDING_WINDOW_BLOCKS * TARGET_BLOCK_TIME_SECS == 24 * 60 
 pub const DEFAULT_INITIAL_TARGET_BITS: u32 = 0x1f00_ffff;
 /// Maximum allowed target (easiest difficulty floor).
 pub const MAX_POW_TARGET_BITS: u32 = 0x1f00_ffff;
+/// Initial difficulty of the real network: about 2^28 (268 million) hash attempts per block.
+/// One ordinary computer then finds a block in roughly the target time, and a large crowd of
+/// miners cannot flood the first hours with blocks. (`DEFAULT_INITIAL_TARGET_BITS` stays easy,
+/// only so that the automatic tests, which mine thousands of blocks, run fast.)
+/// Reason it matters: the difficulty can rise at most 2^16 times above its starting value, so
+/// the starting value sets the highest hash power the network can hold at 30 s per block.
+pub const LAUNCH_INITIAL_TARGET_BITS: u32 = 0x1d10_0000;
 
 const DOMAIN_BLOCK_HEADER_V1: &[u8] = b"KOVIUM_MAINNET_BLOCK_HEADER_V1";
 const DOMAIN_MERKLE_LEAF_V1: &[u8] = b"KOVIUM_MAINNET_MERKLE_LEAF_V1";
@@ -882,7 +889,7 @@ pub fn embedded_genesis_block() -> Result<Block, String> {
 
 /// Creates a brand new genesis block for a new network. Used only once, by `--make-genesis`.
 pub fn generate_genesis_block(miner_address: &str, timestamp: u64) -> Option<Block> {
-    BlockchainState::new_genesis(miner_address, timestamp, DEFAULT_INITIAL_TARGET_BITS).map(|(_, b)| b)
+    BlockchainState::new_genesis(miner_address, timestamp, LAUNCH_INITIAL_TARGET_BITS).map(|(_, b)| b)
 }
 
 #[cfg(test)]
@@ -1841,5 +1848,29 @@ mod tests {
             Ok(block) => assert_eq!(block.header.height, 0),
             Err(msg) => assert!(msg.contains("--make-genesis") || msg.contains("genesis")),
         }
+    }
+
+    #[test]
+    fn test_launch_difficulty_is_valid_and_harder_than_the_test_difficulty() {
+        let launch = compact_to_target(LAUNCH_INITIAL_TARGET_BITS).expect("launch bits are valid");
+        let easy = compact_to_target(DEFAULT_INITIAL_TARGET_BITS).unwrap();
+        let floor = compact_to_target(MAX_POW_TARGET_BITS).unwrap();
+        assert!(launch < easy, "launch difficulty must be harder than the test difficulty");
+        assert!(launch <= floor);
+
+        // Exactly on schedule, the difficulty must stay where it is.
+        let ts = 1_000_000u64;
+        let same = compute_next_asert_target_bits(
+            LAUNCH_INITIAL_TARGET_BITS,
+            0,
+            ts,
+            1,
+            ts + TARGET_BLOCK_TIME_SECS,
+        );
+        assert_eq!(same, LAUNCH_INITIAL_TARGET_BITS);
+
+        // Blocks that come far too fast make it harder, never easier.
+        let harder = compute_next_asert_target_bits(LAUNCH_INITIAL_TARGET_BITS, 0, ts, 500, ts + 10);
+        assert!(compact_to_target(harder).unwrap() < launch);
     }
 }
