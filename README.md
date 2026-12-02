@@ -13,8 +13,26 @@ Independent proof-of-work cryptocurrency written in Rust.
   (use the "direct only" address, useful for exchanges and bots).
 - 30 second blocks, halving every 6 years, hard cap 24,000,000 KOV, 8 decimals.
 
+## About
+Kovium is a real, independent cryptocurrency, built with serious personal effort out of
+passion for the field and a wish to help people use money without a central authority. It is
+open source: anyone can run it, study it, and improve it. There is no company and no coin sale
+behind it.
+
 ## Status
-Experimental. Not audited. No funds should depend on it until an independent security review.
+Active development. The code has **not yet had an independent security audit**, and like any
+unaudited software it may contain mistakes. Until an audit has been done, be careful with the
+amounts you place on it.
+
+Design limits, stated plainly:
+- Only the **signatures** are post-quantum (ML-DSA-65). Hashing, proof-of-work and the rest are
+  ordinary cryptography, so the system as a whole is **not** "quantum-proof".
+- Amounts and addresses are public (transparent UTXO), as in Bitcoin.
+- The proof-of-work algorithm and the initial difficulty will be finalised before launch.
+
+## Open source and contributing
+Anyone may read, test, copy, change and improve this code (see `LICENSE`). Bug reports, reviews,
+tests and pull requests are welcome. Security problems: see `SECURITY.md`.
 
 ## Build and test
 ```
