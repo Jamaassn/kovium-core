@@ -28,7 +28,9 @@ Design limits, stated plainly:
 - Only the **signatures** are post-quantum (ML-DSA-65). Hashing, proof-of-work and the rest are
   ordinary cryptography, so the system as a whole is **not** "quantum-proof".
 - Amounts and addresses are public (transparent UTXO), as in Bitcoin.
-- The proof-of-work algorithm and the initial difficulty will be finalised before launch.
+- Proof-of-work is SHA3-256 with ASERT difficulty; GPUs or ASICs may mine it faster than CPUs.
+
+See `docs/WHITEPAPER.md` (design and parameters) and `docs/PLATFORM_INTEGRATION.md` (rules for exchanges and wallets).
 
 ## Open source and contributing
 Anyone may read, test, copy, change and improve this code (see `LICENSE`). Bug reports, reviews,
