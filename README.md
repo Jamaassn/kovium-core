@@ -2,6 +2,16 @@
 
 Independent proof-of-work cryptocurrency written in Rust.
 
+## Official links
+These are the only official Kovium channels. Any other channel using the Kovium name is not official.
+
+- X: https://x.com/kovium_official
+- Telegram: https://t.me/kovium_official
+- Block explorer: https://jamaassn.github.io/kovium-explorer/
+- Web wallet: https://jamaassn.github.io/kovium-wallet-v2/
+- Seed node: `167.104.171.197:9000`
+  
+## Features
 - **Transparent UTXO model** (like Bitcoin): amounts and addresses are public.
 - **ML-DSA-65 signatures** (NIST FIPS 204, post-quantum): one public key and one signature per transaction (all inputs must belong to the same key), which keeps transactions small. Note: this protects the
   *signatures* against quantum attacks. It does not make the whole system "quantum-proof"
